@@ -534,6 +534,15 @@ wss.on('connection', (ws, req) => {
   let remote = null;
   let headerDone = false;
   let resumeTimer = null;
+  // Local mod (2026-12-26): frames arriving while the upstream dial
+  // is still in flight must be queued, not dropped. Clients that
+  // send the VLESS header and the TLS ClientHello in separate WS
+  // frames (Shadowrocket) lost the ClientHello here because remote
+  // was still null, so the TLS handshake never completed; clients
+  // that pack both into one frame (sing-box) were unaffected.
+  const pending = [];
+  let pendingBytes = 0;
+  const PENDING_CAP = 1024 * 1024;
 
   function fail() { try { ws.close(); } catch {} if (remote) remote.destroy(); }
 
@@ -546,6 +555,10 @@ wss.on('connection', (ws, req) => {
           try { ws._socket.pause(); } catch {}
           remote.once('drain', () => { try { ws._socket.resume(); } catch {} });
         }
+      } else {
+        pendingBytes += chunk.length;
+        if (pendingBytes > PENDING_CAP) return fail();
+        pending.push(chunk);
       }
       return;
     }
@@ -583,14 +596,20 @@ wss.on('connection', (ws, req) => {
     headerDone = true;
     const rest = buf.subarray(headerEnd);
     console.log('vless conn', line.id, '->', host + ':' + port);
+    // Local mod (2026-12-26): answer the VLESS header before dialing
+    // so the client starts sending payload immediately; those frames
+    // land in the pending queue above and flush after the dial.
+    if (ws.readyState === ws.OPEN) ws.send(Buffer.from([0, 0]));
     dialViaProxy(line, host, port, (err, sock, proxyRest) => {
       if (err) return fail();
       console.log('dial ok', line.id);
       remote = sock;
       remote.setTimeout(0);
-      ws.send(Buffer.from([0, 0]));
       if (proxyRest && proxyRest.length && ws.readyState === ws.OPEN) ws.send(proxyRest);
       if (rest.length) remote.write(rest);
+      for (const queued of pending) remote.write(queued);
+      pending.length = 0;
+      pendingBytes = 0;
       remote.on('data', (d) => {
         if (ws.readyState !== ws.OPEN) return;
         ws.send(d);
